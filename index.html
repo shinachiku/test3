@@ -1,0 +1,294 @@
+<!doctype html>
+<html lang="ja">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width,initial-scale=1" />
+  <title>Ping Light (5桁コードで相互点灯)</title>
+  <!-- PeerJS CDN (client) -->
+  <script src="https://unpkg.com/peerjs@1.5.5/dist/peerjs.min.js"></script>
+  <style>
+    :root { --bg:#0d1117; --fg:#e6edf3; --muted:#8b949e; --accent:#2f81f7; --danger:#ff6b6b; }
+    html,body { margin:0; font-family: system-ui, -apple-system, sans-serif; background:var(--bg); color:var(--fg);}
+    .wrap { max-width: 560px; margin: 40px auto; padding: 20px; }
+    .card { background:#161b22; border:1px solid #30363d; border-radius:12px; padding:24px; }
+    h1 { margin:0 0 12px; font-size:20px; }
+    p { color:var(--muted); margin:8px 0 0; }
+    input[type="text"] { width: 180px; font-size:20px; padding:10px 12px; border-radius:10px; border:1px solid #30363d; background:#0b0f14; color:var(--fg); letter-spacing:3px; text-align:center; }
+    button { font-size:16px; padding:10px 16px; border-radius:10px; border:1px solid #30363d; background:#21262d; color:var(--fg); cursor:pointer; }
+    button.primary { background:var(--accent); border-color:#1f6feb; }
+    button:disabled { opacity:.6; cursor:not-allowed; }
+    .row { display:flex; gap:12px; align-items:center; flex-wrap:wrap; }
+    .mt { margin-top:16px; }
+    .light {
+      width:120px; height:120px; border-radius:60px; background:#20262f;
+      border:2px solid #30363d; box-shadow: inset 0 0 30px rgba(0,0,0,.5);
+      transition: all .15s ease-in-out;
+    }
+    .light.on { background:#f5e642; box-shadow: 0 0 20px 8px rgba(245,230,66,.6), inset 0 0 30px rgba(0,0,0,.3); }
+    .state { font-variant-numeric: tabular-nums; }
+    .small { font-size:13px; color:var(--muted); }
+    .danger { color: var(--danger); }
+    .divider { height:1px; background:#30363d; margin:16px 0; }
+    .mono { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; }
+    .pill { display:inline-block; padding:6px 10px; border:1px solid #30363d; border-radius:999px; background:#0b0f14; }
+    .right { text-align:right; }
+    .log { white-space: pre-wrap; font-size:12px; color:#9da7b3; background:#0b0f14; padding:8px; border-radius:8px; border:1px solid #30363d; max-height:120px; overflow:auto; }
+  </style>
+</head>
+<body>
+<div class="wrap">
+  <div class="card" id="screen-join">
+    <h1>5桁コードで接続</h1>
+    <p>同じコードを入力した2台同士がつながります。先に入力した側がホストになります。</p>
+    <div class="row mt">
+      <input id="code" type="text" inputmode="numeric" pattern="[0-9]{5}" maxlength="5" placeholder="12345" />
+      <button id="btn-connect" class="primary">接続</button>
+      <button id="btn-audio" title="音が鳴らないときに押してください">音を有効化</button>
+    </div>
+    <p class="small mt">ヒント: コードは <span class="mono">00000</span>〜<span class="mono">99999</span>（推測されにくい番号を推奨）。</p>
+    <p id="err" class="small danger mt" hidden></p>
+    <div id="dbg" class="log mt" hidden></div>
+  </div>
+
+  <div class="card" id="screen-room" hidden>
+    <div class="row" style="justify-content:space-between;">
+      <div>
+        <h1>接続中 <span id="role" class="pill">--</span></h1>
+        <p class="small">コード: <span id="show-code" class="mono pill"></span></p>
+      </div>
+      <div class="right">
+        <p class="small">相手の状態: <span id="remote-state" class="state mono">OFF</span></p>
+        <p class="small">接続: <span id="conn-state" class="state mono">待機中...</span></p>
+      </div>
+    </div>
+    <div class="divider"></div>
+    <div class="row" style="align-items:center; gap:24px;">
+      <div id="light" class="light" aria-label="相手のライト状態"></div>
+      <div>
+        <button id="btn-toggle" class="primary" disabled>相手を光らせる</button>
+        <p class="small mt">このボタンは<strong>相手側</strong>のライトと音をトグルします。</p>
+      </div>
+    </div>
+  </div>
+</div>
+
+<script>
+(() => {
+  const $ = (id) => document.getElementById(id);
+  const screenJoin = $('screen-join');
+  const screenRoom = $('screen-room');
+  const codeInput = $('code');
+  const btnConnect = $('btn-connect');
+  const btnAudio = $('btn-audio');
+  const roleTag = $('role');
+  const showCode = $('show-code');
+  const connState = $('conn-state');
+  const remoteStateText = $('remote-state');
+  const light = $('light');
+  const btnToggle = $('btn-toggle');
+  const err = $('err');
+  const dbg = $('dbg');
+  const log = (...a) => { dbg.hidden = false; dbg.textContent += a.join(' ') + "\\n"; };
+
+  // --- Audio (Web Audio API) ---
+  let audioCtx = null, osc = null, gain = null, audioEnabled = false;
+  function ensureAudio() {
+    if (!audioCtx) audioCtx = new (window.AudioContext || window.webkitAudioContext)();
+    if (audioCtx.state === 'suspended') audioCtx.resume();
+    audioEnabled = true;
+  }
+  function startBeep() {
+    if (!audioEnabled) return;
+    if (!osc) {
+      osc = audioCtx.createOscillator();
+      gain = audioCtx.createGain();
+      osc.type = 'sine';
+      osc.frequency.value = 880;
+      gain.gain.value = 0.03;
+      osc.connect(gain).connect(audioCtx.destination);
+      osc.start();
+    }
+  }
+  function stopBeep() {
+    if (osc) { try { osc.stop(); } catch {} try { osc.disconnect(); } catch {} try { gain.disconnect(); } catch {} }
+    osc = null; gain = null;
+  }
+
+  btnAudio.addEventListener('click', () => {
+    ensureAudio();
+    btnAudio.textContent = '音を有効化済み';
+    btnAudio.disabled = true;
+  });
+
+  let remoteOn = false;
+  function setRemoteState(on) {
+    remoteOn = !!on;
+    remoteStateText.textContent = remoteOn ? 'ON' : 'OFF';
+    light.classList.toggle('on', remoteOn);
+    btnToggle.textContent = remoteOn ? '相手を消す' : '相手を光らせる';
+  }
+
+  let localOn = false;
+  function setLocalState(on) {
+    localOn = !!on;
+    if (localOn) startBeep(); else stopBeep();
+  }
+
+  // --- PeerJS / WebRTC ---
+  let peer = null;
+  let conn = null;
+  let isHost = false;
+  let roomCode = '';
+
+  const peerOpts = {
+    host: '0.peerjs.com',
+    port: 443,
+    path: '/',
+    secure: true,
+    config: { iceServers: [{ urls: 'stun:stun.l.google.com:19302' }] }, // 軽量NAT越え
+    pingInterval: 5000,
+    debug: 2
+  };
+
+  function safeOpenPeer(withId) {
+    return new Promise((resolve, reject) => {
+      const p = withId ? new Peer(withId, peerOpts) : new Peer(undefined, peerOpts);
+      let opened = false;
+      p.once('open', id => { opened = true; resolve({ peer: p, id }); });
+      p.once('error', e => { if (!opened) reject(e); else log('[peer error]', e.type || '', e.message || e); });
+    });
+  }
+
+  async function connectWithCode(code) {
+    err.hidden = true; err.textContent = '';
+    ensureAudio();
+    dbg.hidden = true; dbg.textContent = '';
+
+    try {
+      // まずホストとしてID確保
+      const { peer: p, id } = await safeOpenPeer(code);
+      peer = p; isHost = (id === code);
+      log('[host] opened id=', id);
+    } catch (e) {
+      // 既に存在 => ゲストとしてランダムIDでopen
+      const taken = String(e?.type || e?.message).includes('unavailable') || String(e?.message).includes('is taken');
+      if (taken) {
+        const { peer: p2, id } = await safeOpenPeer();
+        peer = p2; isHost = false;
+        log('[guest] opened id=', id);
+      } else {
+        return showError('接続に失敗しました: ' + (e?.message || e));
+      }
+    }
+
+    // 画面遷移
+    screenJoin.hidden = true;
+    screenRoom.hidden = false;
+    roomCode = code;
+    roleTag.textContent = isHost ? 'ホスト' : 'ゲスト';
+    showCode.textContent = code;
+
+    if (isHost) {
+      connState.textContent = '相手からの接続待ち…';
+      peer.on('connection', (c) => setupConn(c));
+    } else {
+      connState.textContent = '接続中…';
+      // peerのopen後にconnectする（明示）
+      if (peer.open) startGuestConnect();
+      else peer.once('open', () => startGuestConnect());
+    }
+
+    peer.on('disconnected', () => {
+      connState.textContent = '切断（再接続試行中）';
+      try { peer.reconnect(); } catch {}
+    });
+    peer.on('close', () => {
+      connState.textContent = '接続が閉じられました';
+      btnToggle.disabled = true;
+    });
+    peer.on('error', (e) => {
+      log('[peer error]', e.type || '', e.message || e);
+      if (e.type === 'peer-unavailable') {
+        // 相手が落ちた/未接続
+        connState.textContent = '相手が見つかりません';
+      }
+    });
+  }
+
+  function startGuestConnect(attempt=1) {
+    const maxAttempts = 3;
+    log(`[guest] connect attempt ${attempt}`);
+    const c = peer.connect(roomCode, { reliable: true });
+    let opened = false;
+    const timer = setTimeout(() => {
+      if (!opened) {
+        try { c.close(); } catch {}
+        if (attempt < maxAttempts) {
+          log('[guest] retry...');
+          startGuestConnect(attempt + 1);
+        } else {
+          showError('接続タイムアウト（相手がオフラインか、ネットワークにより直通できません）');
+        }
+      }
+    }, 7000);
+
+    c.on('open', () => {
+      clearTimeout(timer);
+      opened = true;
+      setupConn(c);
+    });
+    c.on('error', e => {
+      log('[conn error]', e?.type || '', e?.message || e);
+    });
+  }
+
+  function setupConn(c) {
+    conn = c;
+    connState.textContent = '接続中';
+    btnToggle.disabled = false;
+    log('[conn] open as', isHost ? 'host' : 'guest');
+
+    btnToggle.onclick = () => {
+      if (!conn?.open) return;
+      conn.send({ type: 'toggle' });
+    };
+
+    conn.on('data', (msg) => {
+      if (msg?.type === 'toggle') {
+        setLocalState(!localOn);
+        conn.send({ type: 'state', on: localOn });
+      } else if (msg?.type === 'state') {
+        setRemoteState(!!msg.on);
+      }
+    });
+
+    // 状態同期
+    try { conn.send({ type: 'state', on: localOn }); } catch {}
+
+    conn.on('close', () => {
+      connState.textContent = '相手が切断';
+      btnToggle.disabled = true;
+      setRemoteState(false);
+      stopBeep();
+    });
+    conn.on('error', (e) => {
+      log('[conn error]', e?.type || '', e?.message || e);
+      showError('通信エラー: ' + (e?.message || e));
+    });
+  }
+
+  function showError(message) {
+    err.hidden = false;
+    err.textContent = message;
+  }
+
+  btnConnect.addEventListener('click', () => {
+    const v = (codeInput.value || '').trim();
+    if (!/^\\d{5}$/.test(v)) return showError('5桁の数字を入力してください');
+    btnConnect.disabled = true;
+    connectWithCode(v).finally(() => { btnConnect.disabled = false; });
+  });
+})();
+</script>
+</body>
+</html>
